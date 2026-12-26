@@ -31,7 +31,7 @@ button:focus-visible,summary:focus-visible{outline:3px solid #4a90e2;outline-off
 </head>
 <body>
 <main>
-  <h1>Télécommande du tapis</h1>
+  <h1>Télécommande du tapis <span class="mut">v2</span></h1>
   <p id="state" class="mut" role="status">Non connecté</p>
   <div id="alert" role="alert" hidden></div>
   <div class="row">
@@ -76,6 +76,14 @@ function alertMsg(t){ $("alert").textContent=t||""; $("alert").hidden=!t; }
 function kmh(v){ return v.toFixed(1).replace(".",","); }
 function showTarget(){ $("target").textContent = target===null ? "--" : kmh(target)+" km/h"; }
 function controls(on){ for(const id of ["stop","start","pause","minus","plus"]) $(id).disabled=!on; }
+const uuid = n => "0000"+n.toString(16).padStart(4,"0")+"-0000-1000-8000-00805f9b34fb";  // forme longue, mieux acceptée par Bluefy
+function errText(e){
+  if(e===undefined||e===null||e==="") return "refus sans explication";
+  if(typeof e==="string") return e;
+  if(e.message) return (e.name&&e.name!=="Error"?e.name+" : ":"")+e.message;
+  try{ const j=JSON.stringify(e); if(j&&j!=="{}") return j; }catch(_){}
+  return String(e);
+}
 const wait = ms => new Promise(r=>setTimeout(r,ms));
 const hex = dv => [...new Uint8Array(dv.buffer,dv.byteOffset,dv.byteLength)].map(b=>b.toString(16).padStart(2,"0")).join(" ");
 
@@ -103,7 +111,7 @@ async function write(bytes){
 async function transact(bytes){
   const p=waitReply(bytes[0]);
   try{ await write(bytes); }
-  catch(err){ if(waiter) waiter.done("erreur"); log("Envoi impossible : "+err.message); return "erreur"; }
+  catch(err){ if(waiter) waiter.done("erreur"); log("Envoi impossible : "+errText(err)); return "erreur"; }
   const r=await p;
   if(r==="timeout") log(NAMES[bytes[0]]+" : aucune réponse du tapis");
   return r;
@@ -186,9 +194,27 @@ function onDisconnect(){
   state("Déconnecté"); log("Connexion perdue");
   alertMsg("Connexion perdue : la bande peut continuer à tourner. Au besoin, mets l'interrupteur sur « O ».");
 }
-async function listen(svc,uuid,fn,label){
-  try{ const c=await svc.getCharacteristic(uuid); c.addEventListener("characteristicvaluechanged",fn); await c.startNotifications(); return c; }
-  catch(err){ log(label+" indisponible : "+err.message); return null; }
+async function listen(svc,id,fn,label){
+  try{ const c=await svc.getCharacteristic(uuid(id)); c.addEventListener("characteristicvaluechanged",fn); await c.startNotifications(); return c; }
+  catch(err){ log(label+" indisponible : "+errText(err)); return null; }
+}
+async function choose(all){
+  const optionalServices=[uuid(0x1826),uuid(0xfff0)];
+  const tries=[
+    ["tous les appareils",{acceptAllDevices:true,optionalServices}],
+    ["service de tapis",{filters:[{services:[uuid(0x1826)]}],optionalServices}],
+    ["tous, sans service",{acceptAllDevices:true}]];
+  if(!all) tries.unshift(["nom FS",{filters:[{namePrefix:"FS"},{services:[uuid(0x1826)]}],optionalServices}]);
+  let last;
+  for(const [label,opt] of tries){
+    const t0=Date.now();
+    try{ return await navigator.bluetooth.requestDevice(opt); }
+    catch(err){
+      last=err; log("Recherche ("+label+") : "+errText(err));
+      if(Date.now()-t0>800 || (err&&err.name==="NotFoundError")) throw err;  // la liste s'est ouverte : fermée par l'utilisateur
+    }
+  }
+  throw last;
 }
 async function connect(all){
   alertMsg("");
@@ -197,23 +223,20 @@ async function connect(all){
   }
   $("connect").disabled=$("all").disabled=true;
   try{
-    const optionalServices=[0x1826,0xfff0];
-    device=await navigator.bluetooth.requestDevice(all
-      ? {acceptAllDevices:true,optionalServices}
-      : {filters:[{namePrefix:"FS"},{services:[0x1826]}],optionalServices});
+    device=await choose(all);
     state("Connexion à "+(device.name||"l'appareil")+"…");
     device.removeEventListener("gattserverdisconnected",onDisconnect);
     device.addEventListener("gattserverdisconnected",onDisconnect);
     const gatt=await device.gatt.connect();
     let svc;
-    try{ svc=await gatt.getPrimaryService(0x1826); }
+    try{ svc=await gatt.getPrimaryService(uuid(0x1826)); }
     catch(_){
-      let old=false; try{ await gatt.getPrimaryService(0xfff0); old=true; }catch(_){}
+      let old=false; try{ await gatt.getPrimaryService(uuid(0xfff0)); old=true; }catch(_){}
       throw new Error(old ? "Ce tapis n'utilise que l'ancien langage FitShow (FFF0). Il faut adapter la page."
                           : "Cet appareil ne propose pas le service de tapis attendu.");
     }
     try{
-      const r=await (await svc.getCharacteristic(0x2ad4)).readValue();
+      const r=await (await svc.getCharacteristic(uuid(0x2ad4))).readValue();
       const lo=r.getUint16(0,true)/100, hi=r.getUint16(2,true)/100;
       if(lo>0) min=lo;
       if(hi>=min) max=Math.min(hi,HARD_MAX);
@@ -227,12 +250,12 @@ async function connect(all){
     state("Connecté à "+(device.name||"ton tapis")); log("Connecté");
     send("prise de contrôle",[0]);
   }catch(err){
-    const cancelled=err.name==="NotFoundError";
+    const cancelled=!!err && err.name==="NotFoundError";
     if(device && device.gatt && device.gatt.connected){ device.removeEventListener("gattserverdisconnected",onDisconnect); device.gatt.disconnect(); }
     cp=null; controls(false); $("connect").disabled=$("all").disabled=false;
     state("Non connecté");
-    if(!cancelled) alertMsg(err.message);
-    log("Connexion : "+err.message);
+    if(!cancelled) alertMsg(errText(err));
+    log("Connexion : "+errText(err));
   }
 }
 $("connect").onclick=()=>connect(false);
