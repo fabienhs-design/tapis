@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Aucune connexion internet n'est permise depuis cette page. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Télécommande du tapis</title>
+<style>
+:root{--bg:#f3f5f4;--card:#fff;--ink:#17211d;--mut:#5b6862;--line:#d5dcd8;--go:#17694a;--stop:#c0231c;--warn:#fff0cc;--warnink:#5c4100}
+@media(prefers-color-scheme:dark){:root{--bg:#111614;--card:#1b2220;--ink:#edf2ef;--mut:#a0aea7;--line:#35403b;--go:#23835f;--stop:#d2342c;--warn:#463609;--warnink:#ffe7a8}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:16px 16px 40px;display:grid;gap:14px}
+h1{font-size:21px;margin:0}
+p{margin:0}
+button{font:inherit;font-weight:600;min-height:56px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;touch-action:manipulation}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible,summary:focus-visible{outline:3px solid #4a90e2;outline-offset:2px}
+.go{background:var(--go);color:#fff;border-color:transparent}
+#stop{background:var(--stop);color:#fff;border:0;min-height:104px;font-size:32px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;text-align:center}
+#speed{font-size:68px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.mut{color:var(--mut);font-size:15px}
+#alert{background:var(--warn);color:var(--warnink);border-radius:12px;padding:14px;font-weight:600}
+[hidden]{display:none!important}
+.big{font-size:28px}
+#log{font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;margin:10px 0 0}
+</style>
+</head>
+<body>
+<main>
+  <h1>Télécommande du tapis</h1>
+  <p id="state" class="mut" role="status">Non connecté</p>
+  <div id="alert" role="alert" hidden></div>
+  <div class="row">
+    <button id="connect" class="go">Connecter</button>
+    <button id="all">Voir tous les appareils</button>
+  </div>
+  <div class="card">
+    <div id="speed">--</div>
+    <p class="mut">km/h, vitesse annoncée par le tapis</p>
+    <p id="info" class="mut"></p>
+  </div>
+  <button id="stop" disabled>STOP</button>
+  <div class="row">
+    <button id="start" class="go" disabled>Démarrer</button>
+    <button id="pause" disabled>Pause</button>
+  </div>
+  <div class="row">
+    <button id="minus" class="big" disabled aria-label="Ralentir">−</button>
+    <button id="plus" class="big" disabled aria-label="Accélérer">+</button>
+  </div>
+  <p class="mut">Vitesse demandée : <b id="target">--</b>. Sur ordinateur, la barre d'espace fait STOP.</p>
+  <p class="mut">Arrêt de secours : l'interrupteur du tapis sur « O ». Fermer cette page n'arrête pas la bande.</p>
+  <details class="card" style="text-align:left" open>
+    <summary>Réponses du tapis</summary>
+    <pre id="log"></pre>
+    <button id="copy" style="width:100%;margin-top:10px">Copier le journal</button>
+  </details>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const HARD_MAX = 8;            // vitesse max indiquée sur le carton
+const STEP = 0.5;
+const NAMES = {0:"Prise de contrôle",2:"Vitesse",7:"Démarrer",8:"Arrêt/Pause"};
+const RESULTS = {1:"accepté",2:"ordre non pris en charge",3:"valeur refusée",4:"échec",5:"contrôle non autorisé"};
+let device=null, cp=null, speed=null, target=null, min=1, max=HARD_MAX;
+let queue=[], busy=false, waiter=null, epoch=0, stopTimer=0;
+
+function log(t){ $("log").textContent = new Date().toLocaleTimeString("fr-FR")+"  "+t+"\n"+$("log").textContent.slice(0,8000); }
+function state(t){ $("state").textContent=t; }
+function alertMsg(t){ $("alert").textContent=t||""; $("alert").hidden=!t; }
+function kmh(v){ return v.toFixed(1).replace(".",","); }
+function showTarget(){ $("target").textContent = target===null ? "--" : kmh(target)+" km/h"; }
+function controls(on){ for(const id of ["stop","start","pause","minus","plus"]) $(id).disabled=!on; }
+const wait = ms => new Promise(r=>setTimeout(r,ms));
+const hex = dv => [...new Uint8Array(dv.buffer,dv.byteOffset,dv.byteLength)].map(b=>b.toString(16).padStart(2,"0")).join(" ");
+
+function onReply(e){
+  const v=e.target.value;
+  if(v.byteLength<3 || v.getUint8(0)!==0x80) return;
+  const op=v.getUint8(1), r=v.getUint8(2);
+  log("Réponse : "+(NAMES[op]||"ordre "+op)+" → "+(RESULTS[r]||"code "+r));
+  if(waiter && waiter.op===op) waiter.done(r);
+}
+function waitReply(op){
+  return new Promise(res=>{
+    const t=setTimeout(()=>done("timeout"),3000);
+    function done(r){ clearTimeout(t); waiter=null; res(r); }
+    waiter={op,done};
+  });
+}
+async function write(bytes){
+  const data=new Uint8Array(bytes);
+  for(let i=0;;i++){
+    try{ return cp.writeValueWithResponse ? await cp.writeValueWithResponse(data) : await cp.writeValue(data); }
+    catch(err){ if(i>=4 || !cp) throw err; await wait(120); }
+  }
+}
+async function transact(bytes){
+  const p=waitReply(bytes[0]);
+  try{ await write(bytes); }
+  catch(err){ if(waiter) waiter.done("erreur"); log("Envoi impossible : "+err.message); return "erreur"; }
+  const r=await p;
+  if(r==="timeout") log(NAMES[bytes[0]]+" : aucune réponse du tapis");
+  return r;
+}
+async function pump(){
+  if(busy) return;
+  busy=true;
+  while(queue.length && cp){
+    const job=queue.shift(), ep=epoch;
+    log("Envoi : "+job.label);
+    let r=await transact(job.bytes);
+    if(r===5 && ep===epoch && cp){ await transact([0]); if(ep===epoch && cp) r=await transact(job.bytes); }
+    if(job.after && ep===epoch) job.after(r);
+  }
+  busy=false;
+}
+function send(label,bytes,after){
+  if(!cp) return;
+  if(bytes[0]===2) queue=queue.filter(j=>j.bytes[0]!==2);  // seule la dernière vitesse compte
+  queue.push({label,bytes,after}); pump();
+}
+function sendSpeed(v){ const n=Math.round(v*100); send("vitesse "+kmh(v)+" km/h",[2,n&255,n>>8]); }
+
+function stop(){
+  if(!cp) return;
+  epoch++; queue=[]; target=null; showTarget(); alertMsg("");
+  if(waiter) waiter.done("interrompu");       // STOP passe avant tout le reste
+  send("STOP",[8,1]);
+  const ep=epoch;
+  clearTimeout(stopTimer);
+  stopTimer=setTimeout(()=>{
+    if(ep!==epoch || speed===0) return;
+    send("STOP (2e essai)",[8,1]);
+    stopTimer=setTimeout(()=>{
+      if(ep!==epoch || speed===0) return;
+      alertMsg(speed===null ? "Impossible de vérifier l'arrêt. Si la bande tourne, mets l'interrupteur sur « O »."
+                            : "La bande ne s'arrête pas. Mets l'interrupteur du tapis sur « O ».");
+    },6000);
+  },5000);
+}
+function start(){
+  epoch++; clearTimeout(stopTimer); alertMsg("");
+  target=min; showTarget();
+  send("démarrer",[7]);
+}
+function pause(){ send("pause",[8,2]); }
+function nudge(d){
+  const base = target!==null ? target : speed;
+  if(!base){ alertMsg("Démarre d'abord la bande."); return; }
+  alertMsg("");
+  target=Math.min(max,Math.max(min,Math.round((base+d)*10)/10));
+  showTarget(); sendSpeed(target);
+}
+
+function onData(e){
+  const v=e.target.value; if(v.byteLength<2) return;
+  const f=v.getUint16(0,true); let o=2, dist=null, time=null;
+  try{
+    if(!(f&1)){ speed=v.getUint16(o,true)/100; o+=2; $("speed").textContent=kmh(speed); }
+    if(f&2) o+=2;
+    if(f&4){ dist=v.getUint16(o,true)+(v.getUint8(o+2)<<16); o+=3; }
+    if(!(f&0x60)){                            // l'allure a une taille variable selon les tapis
+      if(f&8) o+=4;
+      if(f&16) o+=4;
+      if(f&128) o+=5;
+      if(f&256) o+=1;
+      if(f&512) o+=1;
+      if(f&1024) time=v.getUint16(o,true);
+    }
+  }catch(_){}
+  const parts=[];
+  if(time!==null) parts.push(Math.floor(time/60)+" min "+String(time%60).padStart(2,"0")+" s");
+  if(dist!==null) parts.push((dist/1000).toFixed(2).replace(".",",")+" km");
+  if(parts.length) $("info").textContent=parts.join(" · ");
+}
+function onDisconnect(){
+  epoch++; clearTimeout(stopTimer); cp=null; queue=[]; if(waiter) waiter.done("déconnecté");
+  controls(false); speed=null; target=null; showTarget(); $("speed").textContent="--";
+  $("connect").disabled=$("all").disabled=false;
+  state("Déconnecté"); log("Connexion perdue");
+  alertMsg("Connexion perdue : la bande peut continuer à tourner. Au besoin, mets l'interrupteur sur « O ».");
+}
+async function listen(svc,uuid,fn,label){
+  try{ const c=await svc.getCharacteristic(uuid); c.addEventListener("characteristicvaluechanged",fn); await c.startNotifications(); return c; }
+  catch(err){ log(label+" indisponible : "+err.message); return null; }
+}
+async function connect(all){
+  alertMsg("");
+  if(!navigator.bluetooth){
+    alertMsg("Ce navigateur n'a pas accès au Bluetooth. Utilise Chrome sur ordinateur, ou Bluefy sur iPhone."); return;
+  }
+  $("connect").disabled=$("all").disabled=true;
+  try{
+    const optionalServices=[0x1826,0xfff0];
+    device=await navigator.bluetooth.requestDevice(all
+      ? {acceptAllDevices:true,optionalServices}
+      : {filters:[{namePrefix:"FS"},{services:[0x1826]}],optionalServices});
+    state("Connexion à "+(device.name||"l'appareil")+"…");
+    device.removeEventListener("gattserverdisconnected",onDisconnect);
+    device.addEventListener("gattserverdisconnected",onDisconnect);
+    const gatt=await device.gatt.connect();
+    let svc;
+    try{ svc=await gatt.getPrimaryService(0x1826); }
+    catch(_){
+      let old=false; try{ await gatt.getPrimaryService(0xfff0); old=true; }catch(_){}
+      throw new Error(old ? "Ce tapis n'utilise que l'ancien langage FitShow (FFF0). Il faut adapter la page."
+                          : "Cet appareil ne propose pas le service de tapis attendu.");
+    }
+    try{
+      const r=await (await svc.getCharacteristic(0x2ad4)).readValue();
+      const lo=r.getUint16(0,true)/100, hi=r.getUint16(2,true)/100;
+      if(lo>0) min=lo;
+      if(hi>=min) max=Math.min(hi,HARD_MAX);
+      log("Vitesses possibles : "+kmh(min)+" à "+kmh(max)+" km/h");
+    }catch(_){ log("Plage de vitesse inconnue, limite fixée à "+HARD_MAX+" km/h"); }
+    await listen(svc,0x2acd,onData,"Vitesse en direct");
+    await listen(svc,0x2ada,e=>log("État du tapis : "+hex(e.target.value)),"État");
+    const c=await listen(svc,0x2ad9,onReply,"Commande");
+    if(!c) throw new Error("Le tapis ne permet pas la commande à distance.");
+    cp=c; controls(true);
+    state("Connecté à "+(device.name||"ton tapis")); log("Connecté");
+    send("prise de contrôle",[0]);
+  }catch(err){
+    const cancelled=err.name==="NotFoundError";
+    if(device && device.gatt && device.gatt.connected){ device.removeEventListener("gattserverdisconnected",onDisconnect); device.gatt.disconnect(); }
+    cp=null; controls(false); $("connect").disabled=$("all").disabled=false;
+    state("Non connecté");
+    if(!cancelled) alertMsg(err.message);
+    log("Connexion : "+err.message);
+  }
+}
+$("connect").onclick=()=>connect(false);
+$("all").onclick=()=>connect(true);
+$("stop").onclick=stop; $("start").onclick=start; $("pause").onclick=pause;
+$("plus").onclick=()=>nudge(STEP); $("minus").onclick=()=>nudge(-STEP);
+$("copy").onclick=async()=>{ try{ await navigator.clipboard.writeText($("log").textContent); $("copy").textContent="Copié"; }catch(_){ $("copy").textContent="Sélectionne le texte à la main"; } };
+addEventListener("keydown",e=>{ if(e.code==="Space" && cp){ e.preventDefault(); if(!e.repeat) stop(); } });
+addEventListener("keyup",e=>{ if(e.code==="Space" && cp) e.preventDefault(); });
+</script>
+</body>
+</html>
